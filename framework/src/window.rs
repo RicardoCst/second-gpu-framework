@@ -3,7 +3,7 @@
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     rc::Rc,
     thread,
@@ -21,7 +21,7 @@ use windows::{
 };
 
 use crate::{
-    Action, App, Result, When, detect, gpu,
+    App, Result, When, detect, gpu,
     hotkey::Hotkey,
     settings::Settings,
     system,
@@ -38,11 +38,30 @@ pub struct Window<'a, A: App> {
     /// Whether the work is running, so not paused, finished or failed.
     pub working: bool,
     pub status: &'a str,
+    /// Whether the status is about something that went wrong.
+    pub failed: bool,
+    /// Whether the tray is there at all. If not, offer [`Window::start`].
+    pub running: bool,
     /// The card that the user chose. Empty for automatic.
     pub gpu: &'a str,
     /// Whether the card, keys and games are shown. Only matters with [`App::HIDE_SETTINGS`].
     pub settings_open: &'a mut bool,
+    chosen: &'a mut String,
+    used_gpu: &'a str,
+    hotkeys: &'a mut BTreeMap<String, String>,
+    games: &'a mut Vec<String>,
+    ignored: &'a mut Vec<String>,
+    tools: &'a mut Tools,
     kept: &'a mut HashMap<TypeId, Rc<dyn Any>>,
+}
+
+/// What the framework's own controls remember.
+struct Tools {
+    gpus: Vec<String>,
+    programs: Vec<String>,
+    /// The action that is waiting for its new key.
+    listening: Option<&'static str>,
+    error: Option<String>,
 }
 
 impl<A: App> Window<'_, A> {
@@ -71,16 +90,145 @@ impl<A: App> Window<'_, A> {
             self.act(id);
         }
     }
+
+    /// Starts the tray, if it isn't running.
+    pub fn start(&self) {
+        tray::launch(A::INFO.name, None);
+    }
+
+    /// Why the settings could not be read or saved, or why a key can't be used.
+    pub fn error(&self) -> Option<&str> {
+        self.tools.error.as_deref()
+    }
+
+    /// The key of one of [`App::ACTIONS`]. Empty for none.
+    pub fn key(&self, id: &str) -> String {
+        let standard = A::ACTIONS.iter().find(|a| a.id == id).map_or("", |a| a.key);
+        self.hotkeys.get(id).cloned().unwrap_or(standard.into())
+    }
+
+    /// Lets the user choose the graphics card.
+    pub fn card_picker(&mut self, ui: &mut egui::Ui, width: f32) {
+        let gpu = &mut *self.chosen;
+        let missing = !gpu.is_empty() && !self.tools.gpus.contains(gpu);
+        let shown = match (gpu.is_empty(), missing) {
+            (true, _) if self.used_gpu.is_empty() => "Automatic".to_string(),
+            (true, _) => format!("Automatic: {}", self.used_gpu),
+            (_, true) => format!("{gpu} (not found)"),
+            _ => gpu.clone(),
+        };
+        ComboBox::from_id_salt("gpu").width(width).truncate().selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(gpu, String::new(), "Automatic (prefers the one without a monitor)");
+            for name in &self.tools.gpus {
+                ui.selectable_value(gpu, name.clone(), name);
+            }
+        });
+    }
+
+    /// A button with the key of an action. Click it and press another key to change it.
+    pub fn key_button(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(action) = A::ACTIONS.iter().find(|a| a.id == id) else { return };
+        let current = self.key(id);
+        if self.tools.listening != Some(action.id) {
+            let shown = if current.is_empty() { "None" } else { &current };
+            if ui.button(shown).on_hover_text("Click to change").clicked() {
+                self.tools.listening = Some(action.id);
+            }
+            return;
+        }
+        if ui.button("Press a key. Backspace for none.").clicked() {
+            self.tools.listening = None;
+        }
+        let pressed = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = pressed else { return };
+        let mut text = String::new();
+        for (on, name) in [(modifiers.ctrl, "Ctrl+"), (modifiers.alt, "Alt+"), (modifiers.shift, "Shift+")] {
+            if on {
+                text += name;
+            }
+        }
+        text += key.name();
+        match key {
+            egui::Key::Escape => {}
+            egui::Key::Backspace => {
+                self.hotkeys.insert(action.id.into(), String::new());
+            }
+            _ if Hotkey::parse(&text).is_some() => {
+                self.hotkeys.insert(action.id.into(), text);
+            }
+            _ => {
+                self.tools.error = Some(format!("{text} can't be used. Try a function key, or add Ctrl or Alt."));
+                return;
+            }
+        }
+        (self.tools.listening, self.tools.error) = (None, None);
+    }
+
+    /// A button to say that an open program is a game, or that it isn't.
+    pub fn program_picker(&mut self, ui: &mut egui::Ui) {
+        let (programs, games, ignored) = (&mut self.tools.programs, &mut *self.games, &mut *self.ignored);
+        let menu = ui.menu_button("Choose", |ui| {
+            ui.set_min_width(280.0);
+            if programs.is_empty() {
+                ui.label("No other programs are open");
+            }
+            for path in programs.iter() {
+                row(ui, &file_name(path), |ui| {
+                    let never = ui.small_button("Not a game").clicked();
+                    let game = ui.small_button("Game").clicked();
+                    if never || game {
+                        games.retain(|p| p != path);
+                        ignored.retain(|p| p != path);
+                        if never { &mut *ignored } else { &mut *games }.push(path.clone());
+                    }
+                });
+            }
+        });
+        if menu.response.clicked() {
+            *programs = detect::open_programs();
+        }
+    }
+
+    /// The programs that the user chose, with buttons to remove them.
+    pub fn chosen_programs(&mut self, ui: &mut egui::Ui) {
+        for (title, list) in [("Also games", &mut *self.games), ("Not games", &mut *self.ignored)] {
+            if !list.is_empty() {
+                widgets::hint(ui, title);
+                widgets::list(ui, list, |p| file_name(p));
+            }
+        }
+    }
+
+    fn standard_settings(&mut self, ui: &mut egui::Ui) {
+        row(ui, "Graphics card", |ui| self.card_picker(ui, 300.0));
+        for action in A::ACTIONS {
+            row(ui, &format!("Key for \u{201c}{}\u{201d}", action.label), |ui| self.key_button(ui, action.id));
+        }
+        if A::WATCH_GAMES {
+            ui.separator();
+            ui.strong("Games");
+            widgets::hint(ui, match A::WHEN {
+                When::OutOfGame => "Pauses while a game is open. Steam games are found automatically.",
+                When::Always => "Steam games are found automatically.",
+                When::InGame => "Works while a game is open. Steam games are found automatically.",
+            });
+            row(ui, "Another open program", |ui| self.program_picker(ui));
+            self.chosen_programs(ui);
+        }
+    }
 }
 
 struct Shell<A: App> {
     settings: Settings<A::Settings>,
     saved: Settings<A::Settings>,
-    error: Option<String>,
-    gpus: Vec<String>,
-    programs: Vec<String>,
-    /// The action that is waiting for its new key.
-    listening: Option<&'static str>,
+    /// The chosen card, for the app to read while the user picks another.
+    gpu: String,
+    tools: Tools,
     /// The state file as last read.
     raw: Vec<u8>,
     state: State,
@@ -107,114 +255,23 @@ impl<A: App> Shell<A> {
         }
     }
 
-    fn graphics_card(&mut self, ui: &mut egui::Ui) {
-        row(ui, "Graphics card", |ui| {
-            let gpu = &mut self.settings.gpu;
-            let missing = !gpu.is_empty() && !self.gpus.contains(gpu);
-            let shown = match (gpu.is_empty(), missing) {
-                (true, _) if self.state.gpu.is_empty() => "Automatic".to_string(),
-                (true, _) => format!("Automatic: {}", self.state.gpu),
-                (_, true) => format!("{gpu} (not found)"),
-                _ => gpu.clone(),
-            };
-            ComboBox::from_id_salt("gpu").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-                ui.selectable_value(gpu, String::new(), "Automatic (prefers the one without a monitor)");
-                for name in &self.gpus {
-                    ui.selectable_value(gpu, name.clone(), name);
-                }
-            });
-        });
-    }
-
-    fn hotkey(&mut self, ui: &mut egui::Ui, action: &Action) {
-        let current = self.settings.hotkeys.get(action.id).cloned().unwrap_or(action.key.into());
-        if self.listening != Some(action.id) {
-            let shown = if current.is_empty() { "None" } else { &current };
-            if ui.button(shown).on_hover_text("Click to change").clicked() {
-                self.listening = Some(action.id);
-            }
-            return;
-        }
-        if ui.button("Press a key. Backspace for none.").clicked() {
-            self.listening = None;
-        }
-        let pressed = ui.input(|input| {
-            input.events.iter().find_map(|event| match event {
-                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-        });
-        let Some((key, modifiers)) = pressed else { return };
-        let mut text = String::new();
-        for (on, name) in [(modifiers.ctrl, "Ctrl+"), (modifiers.alt, "Alt+"), (modifiers.shift, "Shift+")] {
-            if on {
-                text += name;
-            }
-        }
-        text += key.name();
-        match key {
-            egui::Key::Escape => {}
-            egui::Key::Backspace => {
-                self.settings.hotkeys.insert(action.id.into(), String::new());
-            }
-            _ if Hotkey::parse(&text).is_some() => {
-                self.settings.hotkeys.insert(action.id.into(), text);
-            }
-            _ => {
-                self.error = Some(format!("{text} can't be used. Try a function key, or add Ctrl or Alt."));
-                return;
-            }
-        }
-        (self.listening, self.error) = (None, None);
-    }
-
-    fn games(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Games");
-        widgets::hint(ui, match A::WHEN {
-            When::OutOfGame => "Pauses while a game is open. Steam games are found automatically.",
-            When::Always => "Steam games are found automatically.",
-            When::InGame => "Works while a game is open. Steam games are found automatically.",
-        });
-        let settings = &mut self.settings;
-        row(ui, "Another open program", |ui| {
-            let programs = &mut self.programs;
-            let menu = ui.menu_button("Choose", |ui| {
-                ui.set_min_width(280.0);
-                if programs.is_empty() {
-                    ui.label("No other programs are open");
-                }
-                for path in programs.iter() {
-                    row(ui, &file_name(path), |ui| {
-                        let never = ui.small_button("Not a game").clicked();
-                        let game = ui.small_button("Game").clicked();
-                        if never || game {
-                            settings.games.retain(|p| p != path);
-                            settings.ignored.retain(|p| p != path);
-                            if never { &mut settings.ignored } else { &mut settings.games }.push(path.clone());
-                        }
-                    });
-                }
-            });
-            if menu.response.clicked() {
-                *programs = detect::open_programs();
-            }
-        });
-        for (title, list) in [("Also games", &mut settings.games), ("Not games", &mut settings.ignored)] {
-            if !list.is_empty() {
-                widgets::hint(ui, title);
-                widgets::list(ui, list, |p| file_name(p));
-            }
-        }
-    }
-
     fn part(&mut self) -> Window<'_, A> {
+        self.gpu.clone_from(&self.settings.gpu);
         Window {
             settings: &mut self.settings.app,
             view: &self.view,
             working: self.running && self.state.working,
             status: &self.state.status,
-            gpu: &self.settings.gpu,
+            failed: self.state.failed,
+            running: self.running,
+            gpu: &self.gpu,
             settings_open: &mut self.settings_open,
+            chosen: &mut self.settings.gpu,
+            used_gpu: &self.state.gpu,
+            hotkeys: &mut self.settings.hotkeys,
+            games: &mut self.settings.games,
+            ignored: &mut self.settings.ignored,
+            tools: &mut self.tools,
             kept: &mut self.kept,
         }
     }
@@ -226,20 +283,13 @@ impl<A: App> Shell<A> {
         }
         if self.settings_open {
             A::settings(ui, &mut self.part());
-            self.graphics_card(ui);
-            for action in A::ACTIONS {
-                row(ui, &format!("Key for \u{201c}{}\u{201d}", action.label), |ui| self.hotkey(ui, action));
-            }
-            if A::WATCH_GAMES {
-                ui.separator();
-                self.games(ui);
-            }
+            self.part().standard_settings(ui);
         }
         A::results(ui, &mut self.part());
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
-        if let Some(error) = &self.error {
+        if let Some(error) = &self.tools.error {
             ui.colored_label(widgets::ERROR, error);
         } else if !self.running {
             ui.horizontal(|ui| {
@@ -262,18 +312,22 @@ impl<A: App> eframe::App for Shell<A> {
             watch(A::INFO.name, ui.ctx().clone());
         }
         self.read_state();
-        egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            ui.spacing_mut().item_spacing.y = 8.0;
-            if A::HIDE_SETTINGS {
-                A::window(ui, &mut self.part());
-            }
-            let space = ui.available_height() - 28.0;
-            egui::ScrollArea::vertical().max_height(space).min_scrolled_height(space).auto_shrink([false, false]).show(ui, |ui| self.content(ui));
-            self.footer(ui);
-        });
+        if A::WHOLE_WINDOW {
+            A::window(ui, &mut self.part());
+        } else {
+            egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if A::HIDE_SETTINGS {
+                    A::window(ui, &mut self.part());
+                }
+                let space = ui.available_height() - 28.0;
+                egui::ScrollArea::vertical().max_height(space).min_scrolled_height(space).auto_shrink([false, false]).show(ui, |ui| self.content(ui));
+                self.footer(ui);
+            });
+        }
         if self.settings != self.saved {
-            self.error = self.settings.save(&system::settings_path(A::INFO.name)).err();
+            self.tools.error = self.settings.save(&system::settings_path(A::INFO.name)).err();
             self.saved = self.settings.clone();
         }
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -349,10 +403,13 @@ pub fn run<A: App>() -> Result<()> {
     let mut shell = Shell::<A> {
         saved: settings.clone(),
         settings,
-        error,
-        gpus: gpu::list().unwrap_or_default().into_iter().map(|g| g.name).collect(),
-        programs: Vec::new(),
-        listening: None,
+        gpu: String::new(),
+        tools: Tools {
+            gpus: gpu::list().unwrap_or_default().into_iter().map(|g| g.name).collect(),
+            programs: Vec::new(),
+            listening: None,
+            error,
+        },
         raw: Vec::new(),
         state: State::default(),
         view: A::View::default(),
@@ -364,7 +421,7 @@ pub fn run<A: App>() -> Result<()> {
     shell.read_state();
     let icon = egui::IconData { rgba: info.icon.to_vec(), width: 64, height: 64 };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size(A::SIZE).with_min_inner_size([400.0, 320.0]),
+        viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size(A::SIZE).with_min_inner_size(A::MIN_SIZE),
         ..Default::default()
     };
     eframe::run_native(info.name, options, Box::new(|_| Ok(Box::new(shell)))).map_err(|e| e.to_string())

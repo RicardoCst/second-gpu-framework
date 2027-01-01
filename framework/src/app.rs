@@ -48,6 +48,7 @@ pub trait App: Sized + 'static {
     const ACTIONS: &'static [Action] = &[];
     /// Width and height of the window when it opens.
     const SIZE: [f32; 2] = [460.0, 640.0];
+    const MIN_SIZE: [f32; 2] = [400.0, 320.0];
 
     /// Whether the user can say what counts as a game. Turn it on with [`When::Always`] to use [`Work::open_game`].
     const WATCH_GAMES: bool = !matches!(Self::WHEN, When::Always);
@@ -55,6 +56,10 @@ pub trait App: Sized + 'static {
     /// something else. The app then draws the button for it in [`App::window`], which stays in place above the part
     /// that scrolls.
     const HIDE_SETTINGS: bool = false;
+    /// Leaves the whole window to [`App::window`], without margins, scrolling or a status line. The app then has to show
+    /// the status and errors, and to place [`Window::card_picker`], [`Window::key_button`] and
+    /// [`Window::program_picker`] itself.
+    const WHOLE_WINDOW: bool = false;
     /// Opens the window on every start, except when Windows starts the app. For apps that are mostly a window.
     const OPENS_WINDOW: bool = false;
 

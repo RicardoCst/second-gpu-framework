@@ -1,6 +1,6 @@
 [package]
 name = "second-gpu-build"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "For an app's build.rs: its icon, version details and name"
