@@ -84,7 +84,7 @@ Tests: `cargo test --workspace`, or on Linux `cargo test -p second-gpu -p second
 [ClipTool](https://github.com/RicardoCst/ClipTool), and SemanticSearch, which is not public. An app in its own repository names the exact commit it was made for, so that later changes here can't break it:
 
 ```toml
-second-gpu = { git = "https://github.com/RicardoCst/second-gpu-framework", rev = "ed8f2ba7ca21f8c6466c29a264b0c01c4e9d7471" }
+second-gpu = { git = "https://github.com/RicardoCst/second-gpu-framework", rev = "688c05c228890d4f993dbb33d17045796f1ae2b3" }
 ```
 
 ## Licence
