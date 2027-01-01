@@ -190,6 +190,12 @@ impl Supervisor {
         self.thread.is_some() && !self.link.stopped()
     }
 
+    /// The game in front, or else the last one for as long as `open` says so. Another window in front, such as on
+    /// Alt+Tab, doesn't end a game.
+    pub fn still(&self, front: Option<Game>, open: impl Fn(&Game) -> bool) -> Option<Game> {
+        front.or_else(|| self.game.clone().filter(open))
+    }
+
     fn stop(&self) {
         self.link.inside.lock().unwrap().stop = true;
         self.link.changed.notify_all();
@@ -419,6 +425,23 @@ mod tests {
         t.tick(1, None);
         t.settle();
         assert!(!t.supervisor.working());
+    }
+
+    #[test]
+    fn goes_on_while_another_window_is_in_front() {
+        let mut t = Test::new(When::InGame, until_stopped);
+        t.tick(1, game(1));
+        assert_eq!(t.next(), "start");
+        for _ in 0..5 {
+            let now = t.supervisor.still(None, |_| true);
+            t.tick(1, now);
+            assert!(t.supervisor.working());
+        }
+        assert!(t.said.1.try_recv().is_err(), "it started again");
+        let now = t.supervisor.still(None, |_| false);
+        t.tick(1, now);
+        assert!(!t.supervisor.working());
+        t.settle();
     }
 
     #[test]

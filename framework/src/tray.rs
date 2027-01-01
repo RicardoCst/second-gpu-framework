@@ -242,7 +242,7 @@ impl<A: App> Handler for Host<A> {
         let (games, ignored) = (&self.settings.games, &self.settings.ignored);
         let game = match A::WHEN {
             _ if !A::WATCH_GAMES => None,
-            When::InGame => detect::in_front(games, ignored).or_else(|| self.supervisor.game.take_if(|g| detect::is_open(g)).filter(|g| !ignored.contains(&g.path))),
+            When::InGame => self.supervisor.still(detect::in_front(games, ignored), |g| detect::is_open(g) && !ignored.contains(&g.path)),
             When::OutOfGame | When::Always => detect::any_open(games, ignored),
         };
         let settings = &self.settings;

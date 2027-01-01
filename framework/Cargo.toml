@@ -1,6 +1,6 @@
 [package]
 name = "second-gpu"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 description = "Framework for small Windows tray apps that work on a graphics card you choose"
