@@ -11,9 +11,11 @@ use std::{
 };
 
 use eframe::egui::{self, ComboBox, RichText};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND},
+        Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         System::Threading::CreateMutexW,
         UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
     },
@@ -223,6 +225,9 @@ impl<A: App> Window<'_, A> {
     }
 }
 
+/// Height of the bar at the bottom, see [`App::FILLS_WINDOW`].
+const FOOTER: f32 = 28.0;
+
 struct Shell<A: App> {
     settings: Settings<A::Settings>,
     saved: Settings<A::Settings>,
@@ -237,6 +242,7 @@ struct Shell<A: App> {
     settings_open: bool,
     kept: HashMap<TypeId, Rc<dyn Any>>,
     watching: bool,
+    title_color: Option<egui::Color32>,
 }
 
 fn file_name(path: &str) -> String {
@@ -276,14 +282,19 @@ impl<A: App> Shell<A> {
         }
     }
 
+    /// The app's own settings and those of the framework.
+    fn all_settings(&mut self, ui: &mut egui::Ui) {
+        A::settings(ui, &mut self.part());
+        self.part().standard_settings(ui);
+    }
+
     fn content(&mut self, ui: &mut egui::Ui) {
         if !A::HIDE_SETTINGS {
             A::window(ui, &mut self.part());
             ui.separator();
         }
         if self.settings_open {
-            A::settings(ui, &mut self.part());
-            self.part().standard_settings(ui);
+            self.all_settings(ui);
         }
         A::results(ui, &mut self.part());
     }
@@ -299,21 +310,63 @@ impl<A: App> Shell<A> {
                 }
             });
         } else {
-            let text = RichText::new(&self.state.status);
+            // A bar has room for the first sentence. The rest shows with the mouse on it.
+            let status = self.state.status.as_str();
+            let text = RichText::new(if A::FILLS_WINDOW { status.split_once(". ").map_or(status, |s| s.0) } else { status });
             let text = if self.state.failed { text.color(widgets::ERROR) } else { text.weak() };
             ui.add(egui::Label::new(text).truncate()).on_hover_text(&self.state.status);
         }
     }
 }
 
+impl<A: App> Shell<A> {
+    /// The window of an app with [`App::FILLS_WINDOW`].
+    fn filled(&mut self, ui: &mut egui::Ui) {
+        ui.painter().rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        A::window(ui, &mut self.part());
+        let rest = ui.available_rect_before_wrap();
+        let (middle, bottom) = rest.split_top_bottom_at_y(rest.bottom() - FOOTER);
+        let part = |rect| egui::UiBuilder::new().max_rect(rect);
+        ui.scope_builder(part(middle), |ui| {
+            ui.set_clip_rect(middle);
+            if self.settings_open {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 18, right: 26, top: 12, bottom: 18 }).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(640.0));
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        self.all_settings(ui);
+                    });
+                });
+            } else {
+                A::results(ui, &mut self.part());
+            }
+        });
+        ui.painter().hline(bottom.x_range(), bottom.top(), ui.visuals().widgets.noninteractive.bg_stroke);
+        ui.scope_builder(part(bottom.shrink2(egui::vec2(16.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            if !self.settings_open {
+                A::footer(ui, &mut self.part());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.footer(ui));
+        });
+    }
+}
+
 impl<A: App> eframe::App for Shell<A> {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if !std::mem::replace(&mut self.watching, true) {
             watch(A::INFO.name, ui.ctx().clone());
         }
         self.read_state();
         if A::WHOLE_WINDOW {
             A::window(ui, &mut self.part());
+        } else if A::FILLS_WINDOW {
+            let color = ui.visuals().panel_fill;
+            if self.title_color != Some(color) {
+                self.title_color = Some(color);
+                color_title(frame, color, ui.visuals().dark_mode);
+            }
+            self.filled(ui);
         } else {
             egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -331,6 +384,16 @@ impl<A: App> eframe::App for Shell<A> {
             self.saved = self.settings.clone();
         }
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+/// Gives the title bar the colour of the window. Windows 10 doesn't know the colour and ignores it.
+fn color_title(frame: &eframe::Frame, color: egui::Color32, dark: bool) {
+    let Ok(RawWindowHandle::Win32(window)) = frame.window_handle().map(|h| h.as_raw()) else { return };
+    let window = HWND(window.hwnd.get() as _);
+    let rgb = u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+    for (what, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32), (DWMWA_CAPTION_COLOR, rgb)] {
+        let _ = unsafe { DwmSetWindowAttribute(window, what, (&raw const value).cast(), 4) };
     }
 }
 
@@ -417,6 +480,7 @@ pub fn run<A: App>() -> Result<()> {
         settings_open: !A::HIDE_SETTINGS,
         kept: HashMap::new(),
         watching: false,
+        title_color: None,
     };
     shell.read_state();
     let icon = egui::IconData { rgba: info.icon.to_vec(), width: 64, height: 64 };
@@ -424,5 +488,8 @@ pub fn run<A: App>() -> Result<()> {
         viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size(A::SIZE).with_min_inner_size(A::MIN_SIZE),
         ..Default::default()
     };
-    eframe::run_native(info.name, options, Box::new(|_| Ok(Box::new(shell)))).map_err(|e| e.to_string())
+    eframe::run_native(info.name, options, Box::new(|made| {
+        A::style(&made.egui_ctx);
+        Ok(Box::new(shell))
+    })).map_err(|e| e.to_string())
 }

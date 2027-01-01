@@ -50,6 +50,7 @@ Optional parts, for apps that need more:
 | `Action::open` | A key that opens the window |
 | `HIDE_SETTINGS`, `settings`, `window.settings_open` | `window` stays in place at the top, and all settings hide behind a button that you draw |
 | `WHOLE_WINDOW` | `window` draws everything itself, and places the card picker, keys and games where it wants |
+| `FILLS_WINDOW`, `footer`, `style` | For an app that is mostly its window: no margins, a bar at the bottom, own fonts and colours |
 | `OPENS_WINDOW` | Starting the app opens its window, except when Windows starts it |
 
 ## Moving an older app onto it

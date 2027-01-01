@@ -1,6 +1,6 @@
 [package]
 name = "second-gpu"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Framework for small Windows tray apps that work on a graphics card you choose"
@@ -18,6 +18,7 @@ toml = "1"
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "directml", "api-20"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
@@ -28,6 +29,7 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",

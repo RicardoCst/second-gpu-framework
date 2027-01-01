@@ -60,6 +60,10 @@ pub trait App: Sized + 'static {
     /// the status and errors, and to place [`Window::card_picker`], [`Window::key_button`] and
     /// [`Window::program_picker`] itself.
     const WHOLE_WINDOW: bool = false;
+    /// For an app that is mostly its window, together with [`App::HIDE_SETTINGS`]. [`App::window`] is a bar at the top,
+    /// [`App::results`] gets everything below it, without margins or scrolling, and at the bottom is a bar with
+    /// [`App::footer`] and the status. The title bar gets the colour of the window.
+    const FILLS_WINDOW: bool = false;
     /// Opens the window on every start, except when Windows starts the app. For apps that are mostly a window.
     const OPENS_WINDOW: bool = false;
 
@@ -96,6 +100,12 @@ pub trait App: Sized + 'static {
     /// Draws more of the app's own settings. They are hidden together with the framework's, see
     /// [`App::HIDE_SETTINGS`].
     fn settings(_ui: &mut egui::Ui, _window: &mut Window<Self>) {}
+
+    /// Draws the left part of the bar at the bottom, see [`App::FILLS_WINDOW`].
+    fn footer(_ui: &mut egui::Ui, _window: &mut Window<Self>) {}
+
+    /// Called once, before the window is drawn for the first time. For fonts and colours.
+    fn style(_context: &egui::Context) {}
 
     /// Draws what the work found, below all settings. Use it for anything that can get long.
     fn results(_ui: &mut egui::Ui, _window: &mut Window<Self>) {}
