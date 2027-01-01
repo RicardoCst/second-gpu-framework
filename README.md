@@ -77,14 +77,14 @@ Settings: `%APPDATA%\<App>\settings.toml`. Log and data: `%LOCALAPPDATA%\<App>`.
 On Windows: Rust, and [NSIS](https://nsis.sourceforge.io) for setup files. Without NSIS, `pack` makes a plain zip.
 On Linux: also the `x86_64-pc-windows-gnu` target, mingw-w64 and `nsis`; add `--target x86_64-pc-windows-gnu` to cargo commands, except `cargo kit`.
 
-Tests: `cargo test --workspace`. In Wine, the shader test needs Microsoft's own `d3dcompiler_47.dll`.
+Tests: `cargo test --workspace`, or on Linux `cargo test -p second-gpu -p second-gpu-build -p kit`, because the example app is for Windows only. In Wine, the shader test needs Microsoft's own `d3dcompiler_47.dll`.
 
 ## Apps built on it
 
-[ClipTool](https://github.com/RicardoCst/ClipTool) and [SemanticSearch](https://github.com/RicardoCst/SemanticSearch). An app in its own repository uses a tagged version:
+[ClipTool](https://github.com/RicardoCst/ClipTool) and [SemanticSearch](https://github.com/RicardoCst/SemanticSearch). An app in its own repository names the exact commit it was made for, so that later changes here can't break it:
 
 ```toml
-second-gpu = { git = "https://github.com/RicardoCst/second-gpu-framework", tag = "v0.2.0" }
+second-gpu = { git = "https://github.com/RicardoCst/second-gpu-framework", rev = "ed8f2ba7ca21f8c6466c29a264b0c01c4e9d7471" }
 ```
 
 ## Licence
