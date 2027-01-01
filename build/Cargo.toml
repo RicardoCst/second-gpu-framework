@@ -1,0 +1,11 @@
+[package]
+name = "second-gpu-build"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "For an app's build.rs: its icon, version details and name"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+toml = "1"
+winresource = "0.1.34"

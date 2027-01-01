@@ -1,0 +1,2 @@
+[alias]
+kit = "run -q -p kit --"

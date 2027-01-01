@@ -1,0 +1,16 @@
+[package]
+name = "{package}"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.app]
+name = "{name}"
+about = "Says what it does here, in one line"
+color = "{color}"
+
+[dependencies]
+second-gpu = { path = "../../framework" }
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+second-gpu-build = { path = "../../build" }

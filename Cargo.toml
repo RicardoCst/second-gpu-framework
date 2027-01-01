@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["framework", "build", "kit", "apps/*"]
+default-members = ["kit"]
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,80 @@
+#![windows_subsystem = "windows"]
+
+use std::time::Duration;
+
+use second_gpu::{Action, App, Event, Info, Result, When, Window, Work, compute::Compute, egui, widgets};
+use serde::{Deserialize, Serialize};
+
+/// Runs on the graphics card, once for each number.
+const SHADER: &str = "
+StructuredBuffer<uint> input : register(t0);
+RWStructuredBuffer<uint> output : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    output[id.x] = input[id.x] * input[id.x];
+}";
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    count: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { count: 6400 }
+    }
+}
+
+/// What the work sends to the window.
+#[derive(Default, Serialize, Deserialize)]
+struct View {
+    sum: u64,
+}
+
+struct {name};
+
+impl App for {name} {
+    const INFO: Info = second_gpu::info!();
+    const WHEN: When = When::OutOfGame;
+    const ACTIONS: &'static [Action] = &[Action::new("run", "Run now")];
+    type Settings = Settings;
+    type View = View;
+
+    fn work(work: &Work<Self>) -> Result<()> {
+        let gpu = work.gpu()?;
+        let compute = Compute::new(&gpu)?;
+        let square = compute.program(SHADER)?;
+        work.status(format!("Ready on {}", gpu.name));
+        loop {
+            match work.wait(Duration::from_secs(60)) {
+                Event::Stop => return Ok(()),
+                Event::Timeout | Event::Message(_) | Event::Settings => {}
+                Event::Action(_) => {
+                    let numbers: Vec<u32> = (0..work.settings.count).collect();
+                    let input = compute.buffer(&numbers)?;
+                    let output = compute.empty::<u32>(numbers.len())?;
+                    let groups = work.settings.count.div_ceil(64);
+                    compute.run(&square, &(), &[&input], &[&output], [groups, 1, 1])?;
+                    let sum = compute.read(&output)?.into_iter().map(u64::from).sum();
+                    work.publish(&View { sum });
+                    work.status(format!("Done on {}", gpu.name));
+                }
+            }
+        }
+    }
+
+    fn window(ui: &mut egui::Ui, window: &mut Window<Self>) {
+        ui.strong("{name}");
+        widgets::choice(ui, "How many numbers", &mut window.settings.count, &[(640, "640"), (6400, "6,400"), (64000, "64,000")]);
+        ui.horizontal(|ui| {
+            window.action_button(ui, "run");
+            ui.label(format!("Sum of the squares: {}", window.view.sum));
+        });
+    }
+}
+
+fn main() {
+    second_gpu::run::<{name}>();
+}

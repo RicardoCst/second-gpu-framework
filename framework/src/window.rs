@@ -1,0 +1,371 @@
+//! The window. It runs as its own process, so that the tray never carries a user interface.
+
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    collections::HashMap,
+    path::Path,
+    rc::Rc,
+    thread,
+    time::Duration,
+};
+
+use eframe::egui::{self, ComboBox, RichText};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow},
+    },
+    core::{HSTRING, w},
+};
+
+use crate::{
+    Action, App, Result, When, detect, gpu,
+    hotkey::Hotkey,
+    settings::Settings,
+    system,
+    tray::{self, Kind, State},
+    widgets::{self, row},
+};
+
+/// What an app's part of the window can use.
+pub struct Window<'a, A: App> {
+    /// Changes are saved right away, and restart the work unless [`App::restarts`] says otherwise.
+    pub settings: &'a mut A::Settings,
+    /// What the work published last.
+    pub view: &'a A::View,
+    /// Whether the work is running, so not paused, finished or failed.
+    pub working: bool,
+    pub status: &'a str,
+    /// The card that the user chose. Empty for automatic.
+    pub gpu: &'a str,
+    /// Whether the card, keys and games are shown. Only matters with [`App::HIDE_SETTINGS`].
+    pub settings_open: &'a mut bool,
+    kept: &'a mut HashMap<TypeId, Rc<dyn Any>>,
+}
+
+impl<A: App> Window<'_, A> {
+    /// Asks for one of [`App::ACTIONS`]. False if the tray isn't running.
+    pub fn act(&self, id: &str) -> bool {
+        debug_assert!(A::ACTIONS.iter().any(|a| a.id == id), "{id} is not one of the app's actions");
+        tray::send(A::INFO.name, Kind::Action, id)
+    }
+
+    /// Sends text to the work, which gets it as [`crate::Event::Message`]. False if it can't work now.
+    pub fn send(&self, text: &str) -> bool {
+        tray::send(A::INFO.name, Kind::Message, text)
+    }
+
+    /// Something of your own that stays as long as the window is open, like typed text or loaded pictures. There is
+    /// one for each type.
+    pub fn keep<T: Default + 'static>(&mut self) -> Rc<RefCell<T>> {
+        let kept = self.kept.entry(TypeId::of::<T>()).or_insert_with(|| Rc::new(RefCell::new(T::default())));
+        kept.clone().downcast().expect("stored by its type")
+    }
+
+    /// A button for one of [`App::ACTIONS`].
+    pub fn action_button(&self, ui: &mut egui::Ui, id: &str) {
+        let label = A::ACTIONS.iter().find(|a| a.id == id).map_or(id, |a| a.label);
+        if ui.button(label).clicked() {
+            self.act(id);
+        }
+    }
+}
+
+struct Shell<A: App> {
+    settings: Settings<A::Settings>,
+    saved: Settings<A::Settings>,
+    error: Option<String>,
+    gpus: Vec<String>,
+    programs: Vec<String>,
+    /// The action that is waiting for its new key.
+    listening: Option<&'static str>,
+    /// The state file as last read.
+    raw: Vec<u8>,
+    state: State,
+    view: A::View,
+    running: bool,
+    settings_open: bool,
+    kept: HashMap<TypeId, Rc<dyn Any>>,
+    watching: bool,
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+impl<A: App> Shell<A> {
+    fn read_state(&mut self) {
+        self.running = tray::is_running(A::INFO.name);
+        let raw = std::fs::read(system::state_path(A::INFO.name)).unwrap_or_default();
+        if raw != self.raw
+            && let Ok(state) = serde_json::from_slice::<State>(&raw)
+        {
+            self.view = serde_json::from_value(state.view.clone()).unwrap_or_default();
+            (self.raw, self.state) = (raw, state);
+        }
+    }
+
+    fn graphics_card(&mut self, ui: &mut egui::Ui) {
+        row(ui, "Graphics card", |ui| {
+            let gpu = &mut self.settings.gpu;
+            let missing = !gpu.is_empty() && !self.gpus.contains(gpu);
+            let shown = match (gpu.is_empty(), missing) {
+                (true, _) if self.state.gpu.is_empty() => "Automatic".to_string(),
+                (true, _) => format!("Automatic: {}", self.state.gpu),
+                (_, true) => format!("{gpu} (not found)"),
+                _ => gpu.clone(),
+            };
+            ComboBox::from_id_salt("gpu").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+                ui.selectable_value(gpu, String::new(), "Automatic (prefers the one without a monitor)");
+                for name in &self.gpus {
+                    ui.selectable_value(gpu, name.clone(), name);
+                }
+            });
+        });
+    }
+
+    fn hotkey(&mut self, ui: &mut egui::Ui, action: &Action) {
+        let current = self.settings.hotkeys.get(action.id).cloned().unwrap_or(action.key.into());
+        if self.listening != Some(action.id) {
+            let shown = if current.is_empty() { "None" } else { &current };
+            if ui.button(shown).on_hover_text("Click to change").clicked() {
+                self.listening = Some(action.id);
+            }
+            return;
+        }
+        if ui.button("Press a key. Backspace for none.").clicked() {
+            self.listening = None;
+        }
+        let pressed = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        let Some((key, modifiers)) = pressed else { return };
+        let mut text = String::new();
+        for (on, name) in [(modifiers.ctrl, "Ctrl+"), (modifiers.alt, "Alt+"), (modifiers.shift, "Shift+")] {
+            if on {
+                text += name;
+            }
+        }
+        text += key.name();
+        match key {
+            egui::Key::Escape => {}
+            egui::Key::Backspace => {
+                self.settings.hotkeys.insert(action.id.into(), String::new());
+            }
+            _ if Hotkey::parse(&text).is_some() => {
+                self.settings.hotkeys.insert(action.id.into(), text);
+            }
+            _ => {
+                self.error = Some(format!("{text} can't be used. Try a function key, or add Ctrl or Alt."));
+                return;
+            }
+        }
+        (self.listening, self.error) = (None, None);
+    }
+
+    fn games(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Games");
+        widgets::hint(ui, match A::WHEN {
+            When::OutOfGame => "Pauses while a game is open. Steam games are found automatically.",
+            When::Always => "Steam games are found automatically.",
+            When::InGame => "Works while a game is open. Steam games are found automatically.",
+        });
+        let settings = &mut self.settings;
+        row(ui, "Another open program", |ui| {
+            let programs = &mut self.programs;
+            let menu = ui.menu_button("Choose", |ui| {
+                ui.set_min_width(280.0);
+                if programs.is_empty() {
+                    ui.label("No other programs are open");
+                }
+                for path in programs.iter() {
+                    row(ui, &file_name(path), |ui| {
+                        let never = ui.small_button("Not a game").clicked();
+                        let game = ui.small_button("Game").clicked();
+                        if never || game {
+                            settings.games.retain(|p| p != path);
+                            settings.ignored.retain(|p| p != path);
+                            if never { &mut settings.ignored } else { &mut settings.games }.push(path.clone());
+                        }
+                    });
+                }
+            });
+            if menu.response.clicked() {
+                *programs = detect::open_programs();
+            }
+        });
+        for (title, list) in [("Also games", &mut settings.games), ("Not games", &mut settings.ignored)] {
+            if !list.is_empty() {
+                widgets::hint(ui, title);
+                widgets::list(ui, list, |p| file_name(p));
+            }
+        }
+    }
+
+    fn part(&mut self) -> Window<'_, A> {
+        Window {
+            settings: &mut self.settings.app,
+            view: &self.view,
+            working: self.running && self.state.working,
+            status: &self.state.status,
+            gpu: &self.settings.gpu,
+            settings_open: &mut self.settings_open,
+            kept: &mut self.kept,
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        if !A::HIDE_SETTINGS {
+            A::window(ui, &mut self.part());
+            ui.separator();
+        }
+        if self.settings_open {
+            A::settings(ui, &mut self.part());
+            self.graphics_card(ui);
+            for action in A::ACTIONS {
+                row(ui, &format!("Key for \u{201c}{}\u{201d}", action.label), |ui| self.hotkey(ui, action));
+            }
+            if A::WATCH_GAMES {
+                ui.separator();
+                self.games(ui);
+            }
+        }
+        A::results(ui, &mut self.part());
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.error {
+            ui.colored_label(widgets::ERROR, error);
+        } else if !self.running {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} is not running.", A::INFO.name)).weak());
+                if ui.small_button("Start").clicked() {
+                    tray::launch(A::INFO.name, None);
+                }
+            });
+        } else {
+            let text = RichText::new(&self.state.status);
+            let text = if self.state.failed { text.color(widgets::ERROR) } else { text.weak() };
+            ui.add(egui::Label::new(text).truncate()).on_hover_text(&self.state.status);
+        }
+    }
+}
+
+impl<A: App> eframe::App for Shell<A> {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if !std::mem::replace(&mut self.watching, true) {
+            watch(A::INFO.name, ui.ctx().clone());
+        }
+        self.read_state();
+        egui::Frame::central_panel(ui.style()).inner_margin(18.0).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if A::HIDE_SETTINGS {
+                A::window(ui, &mut self.part());
+            }
+            let space = ui.available_height() - 28.0;
+            egui::ScrollArea::vertical().max_height(space).min_scrolled_height(space).auto_shrink([false, false]).show(ui, |ui| self.content(ui));
+            self.footer(ui);
+        });
+        if self.settings != self.saved {
+            self.error = self.settings.save(&system::settings_path(A::INFO.name)).err();
+            self.saved = self.settings.clone();
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+/// Redraws the window as soon as the work has something new, without drawing all the time.
+fn watch(app: &'static str, context: egui::Context) {
+    thread::spawn(move || {
+        let path = system::state_path(app);
+        let mut last = None;
+        loop {
+            let changed = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if changed != last {
+                last = changed;
+                context.request_repaint();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
+
+/// Takes over older settings if there is no settings file yet.
+pub fn first_settings<A: App>(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    if let Some(settings) = A::first_settings() {
+        let text = match settings.save(path) {
+            Ok(()) => "took over the settings of an older version".into(),
+            Err(e) => format!("taking over older settings: {e}"),
+        };
+        system::log(A::INFO.name, &text);
+    }
+}
+
+/// Shows the window that is already open. False if there is none.
+pub fn bring_to_front(app: &str) -> bool {
+    unsafe {
+        // The class is the one winit gives its windows. Folders in Explorer can have the same title.
+        let Ok(window) = FindWindowW(w!("Window Class"), &HSTRING::from(app)) else { return false };
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindow(window, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(window);
+    }
+    true
+}
+
+pub fn run<A: App>() -> Result<()> {
+    let info = A::INFO;
+    // Held until this process ends. A second one may start before the first has a window, as on a double click.
+    let _only = unsafe { CreateMutexW(None, false, &HSTRING::from(format!("Local\\SecondGpu.{}.Window", info.name))) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        for _ in 0..30 {
+            if bring_to_front(info.name) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Ok(());
+    }
+    let path = system::settings_path(info.name);
+    first_settings::<A>(&path);
+    let (settings, error) = match Settings::load(&path) {
+        Ok(settings) => (settings, None),
+        Err(e) => (Settings::default(), Some(e)),
+    };
+    // The file must exist, or the window would open again on every start.
+    if !path.exists() {
+        let _ = settings.save(&path);
+    }
+    let mut shell = Shell::<A> {
+        saved: settings.clone(),
+        settings,
+        error,
+        gpus: gpu::list().unwrap_or_default().into_iter().map(|g| g.name).collect(),
+        programs: Vec::new(),
+        listening: None,
+        raw: Vec::new(),
+        state: State::default(),
+        view: A::View::default(),
+        running: false,
+        settings_open: !A::HIDE_SETTINGS,
+        kept: HashMap::new(),
+        watching: false,
+    };
+    shell.read_state();
+    let icon = egui::IconData { rgba: info.icon.to_vec(), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_icon(icon).with_inner_size(A::SIZE).with_min_inner_size([400.0, 320.0]),
+        ..Default::default()
+    };
+    eframe::run_native(info.name, options, Box::new(|_| Ok(Box::new(shell)))).map_err(|e| e.to_string())
+}
