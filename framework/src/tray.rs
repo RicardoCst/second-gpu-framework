@@ -92,6 +92,8 @@ struct Host<A: App> {
     window: HWND,
     settings: Settings<A::Settings>,
     changed: Option<SystemTime>,
+    /// How often reading the settings failed in a row.
+    tries: u8,
     supervisor: Supervisor,
     shown: Option<(bool, String)>,
     icons: [HICON; 2],
@@ -204,6 +206,7 @@ impl<A: App> Host<A> {
         self.changed = changed;
         match Settings::load(&path) {
             Ok(new) => {
+                self.tries = 0;
                 let old = std::mem::replace(&mut self.settings, new);
                 if old.gpu != self.settings.gpu || (old.app != self.settings.app && A::restarts(&old.app, &self.settings.app)) {
                     self.supervisor.restart();
@@ -212,6 +215,8 @@ impl<A: App> Host<A> {
                 }
                 self.set_hotkeys();
             }
+            // The window may be writing it right now, so the next ticks try again before anyone hears about it.
+            Err(_) if self.tries < 6 => (self.tries, self.changed) = (self.tries + 1, None),
             Err(e) => self.warn(&e),
         }
     }
@@ -469,6 +474,7 @@ pub fn run<A: App>() -> Result<()> {
         window,
         settings: Settings::default(),
         changed: None,
+        tries: 0,
         supervisor: Supervisor::new(A::WHEN),
         shown: Some((false, "Starting".into())),
         icons: [icon([170; 3]), icon(picture::color(info.color))],
