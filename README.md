@@ -55,7 +55,7 @@ Optional parts, for apps that need more:
 
 ## Moving an older app onto it
 
-- Keep the app's name, so that the installer updates the old version.
+- Keep the app's name, so that the installer updates the old version. An app that does get another name lists the earlier ones in `old_names`. The installer then closes and removes the old app and keeps its choices (starting with Windows, the shortcut on the desktop). Its settings and data stay where they were: the app takes them over, the settings in `first_settings` and the data when it starts.
 - `first_settings` returns the old settings. It is asked only when there is no `settings.toml` yet.
 - Under `[package.metadata.app]`: `old_windows` lists the window classes of older versions, which the app and the installer close; `old_settings` and `data` list files and folders that go when the user also deletes the settings. `build/src/lib.rs` shows how to write them.
 - The installer puts `name`.exe in place, whatever the package is called. The program file must have the package's name, so don't set another name under `[[bin]]`.

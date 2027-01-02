@@ -113,6 +113,14 @@ fn close_old(about: &About) -> String {
     about.old_windows.iter().map(|class| format!("  !insertmacro CloseWindow \"{class}\" \"\"\n")).collect()
 }
 
+/// The lines that take the place of the app under an earlier name: its choices are kept, and the rest goes. Its settings and
+/// data stay, as only the app knows what to do with them.
+fn replace_old(about: &About) -> (String, String) {
+    let choices = about.old_names.iter().map(|n| format!("  !insertmacro OldChoices \"{n}\"\n")).collect();
+    let remove = about.old_names.iter().map(|n| format!("  !insertmacro RemoveOld \"{n}\"\n")).collect();
+    (choices, remove)
+}
+
 /// The lines that remove what the app itself wrote, apart from what every app has.
 fn remove_data(about: &About) -> String {
     let places = about.data.iter().map(|e| ("$LOCALAPPDATA", e)).chain(about.old_settings.iter().map(|e| ("$APPDATA", e)));
@@ -198,11 +206,14 @@ fn pack(root: &Path, app: &str) -> Result<PathBuf> {
     let setup = dist.join(format!("{name}-Setup.exe"));
     let ico = dist.join(format!("{package}.ico"));
     write(&ico, icon(&about)?)?;
+    let (choices, replace) = replace_old(&about);
     let text = include_str!("installer.nsi")
         .replace("@NAME@", name)
         .replace("@ABOUT@", &quoted(&about.about))
         .replace("@VERSION@", version)
         .replace("@OLD@", &close_old(&about))
+        .replace("@REPLACE@", &replace)
+        .replace("@CHOICES@", &choices)
         .replace("@DATA@", &remove_data(&about))
         .replace("@OUT@", &quoted(&setup.display().to_string()))
         .replace("@ICON@", &quoted(&ico.display().to_string()))
@@ -269,6 +280,10 @@ mod tests {
         let lines = remove_data(&about);
         let lines: Vec<&str> = lines.lines().map(str::trim).collect();
         assert_eq!(lines, [r#"Delete "$LOCALAPPDATA\MyApp\index.bin""#, r#"RMDir /r "$LOCALAPPDATA\MyApp\models""#, r#"Delete "$APPDATA\MyApp\config.toml""#]);
+        let about = read("old_names = ['MyOldApp']").unwrap();
+        assert_eq!(replace_old(&about), ("  !insertmacro OldChoices \"MyOldApp\"\n".into(), "  !insertmacro RemoveOld \"MyOldApp\"\n".into()));
+        assert!(read("old_names = ['My App']").is_err());
+        assert!(read("old_names = ['MyApp']").is_err());
         for bad in ["", "/", ".", "..", "../x", "a/../../b/", "C:/x/", "*", "a//", "$DESKTOP/", ". ./", "x\\\\y"] {
             assert!(read(&format!("data = [\"{bad}\"]")).is_err(), "{bad}");
         }

@@ -7,6 +7,7 @@
 //! color = "4a90e2"
 //! icon = "icon.png"                     # optional, square; otherwise a ring in the colour
 //! # Only for apps that are older than the framework, or keep files outside `Work::data_folder`:
+//! old_names = ["MyOldApp"]               # earlier names, which the installer replaces; the app itself moves its data
 //! old_windows = ["MyApp.Tray"]            # window classes of older versions, closed by the app and the installer
 //! data = ["index.bin", "models/"]         # in %LOCALAPPDATA%\MyApp, removed with the settings; "/" is a folder
 //! old_settings = ["config.toml"]          # the same in %APPDATA%\MyApp
@@ -26,6 +27,8 @@ pub struct About {
     pub icon: Option<PathBuf>,
     pub version: String,
     pub old_windows: Vec<String>,
+    /// What the app was called before.
+    pub old_names: Vec<String>,
     pub data: Vec<String>,
     pub old_settings: Vec<String>,
     /// Of the program file, without `.exe`.
@@ -52,7 +55,7 @@ pub fn about(folder: &Path) -> Result<About, String> {
         let texts = value.as_array().and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect::<Option<Vec<_>>>());
         texts.ok_or(format!("{key} in {} must be a list of texts", path.display()))
     };
-    let (data, old_settings, old_windows) = (list("data")?, list("old_settings")?, list("old_windows")?);
+    let (data, old_settings, old_windows, old_names) = (list("data")?, list("old_settings")?, list("old_windows")?, list("old_names")?);
     for entry in data.iter().chain(&old_settings) {
         // These are deleted, so they can't be allowed to point anywhere else.
         let parts = entry.strip_suffix('/').unwrap_or(entry).split('/');
@@ -65,10 +68,13 @@ pub fn about(folder: &Path) -> Result<About, String> {
     }
     let name = own("name")?;
     // It becomes a folder, a registry key and part of the installer script.
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(format!("the app name {name:?} can only have letters and digits"));
+    if let Some(bad) = old_names.iter().chain([&name]).find(|n| n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric())) {
+        return Err(format!("the app name {bad:?} can only have letters and digits"));
     }
-    Ok(About { name, about: own("about")?, color: own("color")?, icon, old_windows, data, old_settings, version: standard("version")?, package: standard("name")? })
+    if old_names.contains(&name) {
+        return Err(format!("{name} can't be an old name of itself"));
+    }
+    Ok(About { name, about: own("about")?, color: own("color")?, icon, old_windows, old_names, data, old_settings, version: standard("version")?, package: standard("name")? })
 }
 
 /// The app's picture at some sizes, as RGBA.

@@ -83,9 +83,36 @@ VIAddVersionKey "LegalCopyright" ""
   ClearErrors
 !macroend
 
+; The app under an earlier name. Its own uninstaller keeps the settings and data.
+!macro RemoveOld OLDNAME
+  !insertmacro CloseWindow "Window Class" "${OLDNAME}"
+  !insertmacro CloseWindow "SecondGpu.${OLDNAME}" ""
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${OLDNAME}" "InstallLocation"
+  ${If} $3 != ""
+  ${AndIf} ${FileExists} "$3\Uninstall.exe"
+    ; With _?= it runs where it is, so that it can be waited for. It can't delete itself then.
+    ExecWait '"$3\Uninstall.exe" /S _?=$3'
+    Delete "$3\Uninstall.exe"
+    RMDir "$3"
+  ${EndIf}
+  ClearErrors
+!macroend
+
+; What was chosen for it is ticked again.
+!macro OldChoices OLDNAME
+  ReadRegStr $0 HKCU "${RUN}" "${OLDNAME}"
+  ${If} $0 != ""
+    !insertmacro SelectSection ${SecRun}
+  ${EndIf}
+  ${If} ${FileExists} "$DESKTOP\${OLDNAME}.lnk"
+    !insertmacro SelectSection ${SecDesktop}
+  ${EndIf}
+!macroend
+
 Section "${NAME}" SecMain
   SectionIn RO
   !insertmacro CloseApp
+@REPLACE@
 @ADD@
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -129,6 +156,7 @@ Function .onInit
   ${If} ${FileExists} "$DESKTOP\${NAME}.lnk"
     !insertmacro SelectSection ${SecDesktop}
   ${EndIf}
+@CHOICES@
 FunctionEnd
 
 ; Removes only what was installed.
